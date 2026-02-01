@@ -1,0 +1,180 @@
+function [targetSpeed, stage, driveEnable, pathCmd, ledStripCmd] = TaxiMissionManager(currentPose, measuredSpeed, lidarOK)
+%#codegen
+%
+% Outputs:
+%   targetSpeed  [m/s]     -> speedController.desiredSpeed
+%   stage        [1..6]    -> scope/debug
+%   driveEnable  [bool]    -> AND with lidarOperatingFlag -> speedController.armQCar
+%   pathCmd      [int32]   -> pathPlanner.desiredPathCmd
+%   ledStripCmd  [3x1]     -> writeToQCarDAC.ledStrip [R;G;B] (%)
+
+% ---------------- MISSION TARGETS ----------------
+hub     = [-1.205; -0.83];
+pickup  = [ 0.125;  4.395];
+dropoff = [-0.905;  0.800];
+
+% ---------------- PATH IDS  ----------------
+% hub:    best path = 7
+% pickup: best path = 4
+% dropoff best path = 7
+pathToPickup  = int32(4);
+pathToDropoff = int32(7);
+pathToHub     = int32(7);
+
+% ---------------- TUNING ----------------
+arrivalRadius  = 0.30;  % m  IMPORTANT: dropoff is ~0.254m from path 7
+vStopThresh    = 0.10;  % m/s
+stopTime       = 2.0;   % seconds (pickup & dropoff)
+hubConfirmTime = 0.5;   % seconds stopped before disarming (prevents creeping)
+
+vCruise = 0.40;         % m/s
+aBrake  = 0.90;         % m/s^2
+dBuffer = 0.05;         % m
+
+Ts = 0.002;             
+% LED scaling:
+%  block label shows "(%)", so 0..100 is correct in most Quanser setups.
+LED_MAX = 100;
+% -------------------------------------------------
+
+persistent s tStop hubStopped
+if isempty(s)
+    s = uint8(1);        % 1=go pickup, 2=stop pickup, 3=go dropoff, 4=stop dropoff, 5=go hub, 6=final hub stop
+    tStop = 0.0;
+    hubStopped = false;
+end
+
+% Defaults
+targetSpeed = 0.0;
+driveEnable = true;
+pathCmd     = pathToPickup;
+
+% LED strip MUST be 3x1: [R; G; B]
+ledStripCmd = [0; 0; 0];
+
+% Convenience LED colors (3x1)
+magenta = [LED_MAX; 0;       LED_MAX];
+green   = [0;       LED_MAX; 0];
+blue    = [0;       0;       LED_MAX];
+orange  = [LED_MAX; 0.5*LED_MAX; 0];
+
+% If localization not OK => stop, disarm, show magenta
+if nargin >= 3
+    if ~lidarOK
+        targetSpeed = 0.0;
+        driveEnable = false;
+        stage = s;
+        pathCmd = pathToPickup;
+        ledStripCmd = magenta;
+        tStop = 0.0;
+        hubStopped = false;
+        return;
+    end
+end
+
+pos = currentPose(1:2);
+v   = abs(measuredSpeed);
+
+% Braking-based speed limit so it naturally slows near goals
+speedLimitFromDistance = @(d) sqrt( max( 2*aBrake*max(d - dBuffer, 0.0), 0.0) );
+
+% Select commanded path based on stage (includes stop stages)
+if s == 1 || s == 2
+    pathCmd = pathToPickup;
+elseif s == 3 || s == 4
+    pathCmd = pathToDropoff;
+else
+    pathCmd = pathToHub;
+end
+
+switch s
+    case 1 % Drive to PICKUP
+        ledStripCmd = green;
+
+        d = norm(pos - pickup);
+        targetSpeed = min(vCruise, speedLimitFromDistance(d));
+
+        % Distance-only trigger (robust)
+        if (d < arrivalRadius)
+            s = uint8(2);
+            tStop = 0.0;
+        end
+
+    case 2 % STOP at PICKUP for 2 seconds (Blue)
+        ledStripCmd = blue;
+        targetSpeed = 0.0;
+
+        if v < vStopThresh
+            tStop = tStop + Ts;
+        else
+            tStop = 0.0;
+        end
+
+        if tStop >= stopTime
+            s = uint8(3);
+            tStop = 0.0;
+        end
+
+    case 3 % Drive to DROPOFF
+        ledStripCmd = green;
+
+        d = norm(pos - dropoff);
+        targetSpeed = min(vCruise, speedLimitFromDistance(d));
+
+        if (d < arrivalRadius)
+            s = uint8(4);
+            tStop = 0.0;
+        end
+
+    case 4 % STOP at DROPOFF for 2 seconds (Orange)
+        ledStripCmd = orange;
+        targetSpeed = 0.0;
+
+        if v < vStopThresh
+            tStop = tStop + Ts;
+        else
+            tStop = 0.0;
+        end
+
+        if tStop >= stopTime
+            s = uint8(5);
+            tStop = 0.0;
+        end
+
+    case 5 % Drive back to HUB
+        ledStripCmd = green;
+
+        d = norm(pos - hub);
+        targetSpeed = min(vCruise, speedLimitFromDistance(d));
+
+        if (d < arrivalRadius)
+            s = uint8(6);
+            tStop = 0.0;
+            hubStopped = false;
+        end
+
+    otherwise % 6 = Final HUB STOP (Magenta) then disarm after confirmed stop
+        ledStripCmd = magenta;
+        targetSpeed = 0.0;
+
+        if ~hubStopped
+            if v < vStopThresh
+                tStop = tStop + Ts;
+            else
+                tStop = 0.0;
+            end
+
+            if tStop >= hubConfirmTime
+                hubStopped = true;
+            end
+        end
+
+        % Disarm after confirmed stop so it never creeps
+        if hubStopped
+            driveEnable = false;
+        else
+            driveEnable = true;
+        end
+end
+
+stage = s;
